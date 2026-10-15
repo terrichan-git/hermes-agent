@@ -17,7 +17,7 @@
 
 import { DatabaseSync } from 'node:sqlite';
 import { closeSync, chmodSync, existsSync, openSync } from 'fs';
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'crypto';
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'crypto';
 import { classifyChatJid } from './scope_filter.js';
 
 const COVERAGE_STATES = ['syncing', 'caught_up', 'partial', 'unsupported', 'failed'];
@@ -352,7 +352,9 @@ class ArchiveStore {
     const participant = participantOf(key);
     const ts = toEpochSeconds(timestamp);
     const body = encodeJson(payload);
-    const eventKey = createHash('sha256')
+    // Keyed, so a low-entropy payload (say, a reaction emoji) cannot be confirmed
+    // by hashing candidates against the stored event_key column.
+    const eventKey = createHmac('sha256', this.#key)
       .update([kind, key.remoteJid, key.id, participant, ts, body].join('\u0001'))
       .digest('hex');
     const aad = `events|${eventKey}`;

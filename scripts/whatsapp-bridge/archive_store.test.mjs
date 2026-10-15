@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { openArchive, parseArchiveKeyHex } from './archive_store.js';
 
@@ -194,6 +194,21 @@ test('a sealed payload is bound to its row: swapping ciphertext between rows fai
   assert.throws(() => b.getMessage({ remoteJid: GROUP, id: 'SWAP-A' }));
   assert.equal(b.getMessage({ remoteJid: GROUP, id: 'SWAP-B' }).conversation, 'second');
   b.close();
+});
+
+test('an event key is keyed: a plain SHA-256 of the payload is not in the database', () => {
+  const a = open();
+  a.recordMessages([item(GROUP, 'H1')]);
+  const payload = { emoji: '👍' };
+  a.recordEvent({ key: { remoteJid: GROUP, id: 'H1' }, kind: 'reaction', timestamp: 1_700_000_300, payload });
+  a.close();
+  // The unkeyed hash the store used before this fix, over the same tuple.
+  const body = JSON.stringify(payload);
+  const guess = createHash('sha256')
+    .update(['reaction', GROUP, 'H1', '', 1_700_000_300, body].join('\u0001'))
+    .digest('hex');
+  const raw = readFileSync(dbPath);
+  assert.equal(raw.includes(Buffer.from(guess)), false);
 });
 
 test('edits, deletes and reactions are events; re-recording the same event is a no-op', () => {
