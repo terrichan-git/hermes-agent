@@ -94,8 +94,6 @@ const SEND_READ_RECEIPTS =
 //   BRIDGE_DM_INGEST_ENABLED  accepted but inert in phase 1: DM ingestion is not implemented
 const ARCHIVE_ENABLED = parseBool(process.env.BRIDGE_ARCHIVE_ENABLED);
 const DM_INGEST_ENABLED = parseBool(process.env.BRIDGE_DM_INGEST_ENABLED);
-// Sits beside the session directory, so the archive shares the profile-scoped location.
-const ARCHIVE_PATH = path.join(path.dirname(SESSION_DIR), 'archive.db');
 
 let authConfig;
 try {
@@ -109,6 +107,8 @@ const auth = createAuth(authConfig);
 
 const PORT = parseInt(getArg('port', '3000'), 10);
 const SESSION_DIR = getArg('session', path.join(process.env.HOME || '~', '.hermes', 'whatsapp', 'session'));
+// Sits beside the session directory, so the archive shares the profile-scoped location.
+const ARCHIVE_PATH = path.join(path.dirname(SESSION_DIR), 'archive.db');
 // Cache directories: the Python gateway passes the profile-aware paths via
 // env (HERMES_HOME-aware, new cache/ layout).  Fall back to the legacy
 // hardcoded locations for bridges launched outside the gateway.
