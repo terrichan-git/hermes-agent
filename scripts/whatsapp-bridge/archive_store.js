@@ -16,7 +16,8 @@
  */
 
 import { DatabaseSync } from 'node:sqlite';
-import { closeSync, chmodSync, existsSync, openSync } from 'fs';
+import { closeSync, chmodSync, existsSync, mkdirSync, openSync } from 'fs';
+import pathModule from 'node:path';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'crypto';
 import { classifyChatJid } from './scope_filter.js';
 
@@ -154,13 +155,17 @@ function validKey(key) {
  * @param {() => Buffer|null} opts.getKey  Key provider. Must return a 32-byte Buffer.
  * @param {string[]} [opts.selfIds]     The bridge's own JIDs, for self-chat refusal reasons.
  */
-export function openArchive({ path, getKey, selfIds = [] }) {
+export function openArchive({ path, getKey, selfIds = [], hardenPermissions = false }) {
   if (typeof getKey !== 'function') throw new Error('archive key provider is required');
   const key = getKey();
   if (!Buffer.isBuffer(key) || key.length !== 32) {
     throw new Error('archive key is missing or invalid; refusing to open the archive');
   }
 
+  if (hardenPermissions) {
+    mkdirSync(pathModule.dirname(path), { recursive: true, mode: 0o700 });
+    chmodSync(pathModule.dirname(path), 0o700);
+  }
   // Create the file owner-only before SQLite writes into it.
   if (!existsSync(path)) closeSync(openSync(path, 'a', 0o600));
   const db = new DatabaseSync(path);
@@ -168,6 +173,9 @@ export function openArchive({ path, getKey, selfIds = [] }) {
     if (existsSync(path + suffix)) chmodSync(path + suffix, 0o600);
   }
   db.exec('PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;');
+  for (const suffix of ['', '-wal', '-shm']) {
+    if (existsSync(path + suffix)) chmodSync(path + suffix, 0o600);
+  }
 
   const store = new ArchiveStore(db, key, selfIds);
   try {
@@ -424,6 +432,10 @@ class ArchiveStore {
     return this.#db.prepare('SELECT COUNT(*) AS n FROM messages WHERE remote_jid = ?').get(chatId).n;
   }
 
+  isInScope(chatId) {
+    return this.#scope(chatId).inScope;
+  }
+
   getCheckpoint(chatId) {
     if (!this.#scope(chatId).inScope) return null;
     const row = this.#db.prepare('SELECT * FROM sync_checkpoints WHERE chat_id = ?').get(chatId);
@@ -440,6 +452,116 @@ class ArchiveStore {
     };
   }
 
+  listChats({ type } = {}) {
+    const allowed = new Set(['group', 'channel', 'community']);
+    if (type != null && !allowed.has(type)) return [];
+    const rows = this.#db.prepare(`
+      SELECT c.chat_id, c.kind, c.parent_community_id, c.name_enc,
+             s.earliest_ts, s.latest_ts, COALESCE(s.message_count, 0) AS message_count,
+             COALESCE(s.coverage, 'partial') AS coverage
+      FROM chats c LEFT JOIN sync_checkpoints s ON s.chat_id = c.chat_id
+      ORDER BY c.chat_id
+    `).all();
+    return rows.filter(row => {
+      if (!this.#scope(row.chat_id).inScope) return false;
+      if (!type) return true;
+      if (type === 'community') return row.kind === 'community' || row.kind === 'community_announce';
+      return row.kind === type;
+    }).map(row => ({
+      chatId: row.chat_id,
+      kind: row.kind,
+      parentCommunityId: row.parent_community_id,
+      name: row.name_enc ? this.#open(row.name_enc, `chats|name|${row.chat_id}`) : null,
+      coverage: row.coverage,
+      earliestTs: row.earliest_ts,
+      latestTs: row.latest_ts,
+      messageCount: row.message_count,
+    }));
+  }
+
+  #decodeCursor(cursor) {
+    if (!cursor) return null;
+    try {
+      const value = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+      return Number.isInteger(value.ts) && typeof value.id === 'string' ? value : null;
+    } catch { return null; }
+  }
+
+  #pageRows(rows, limit) {
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    return {
+      page,
+      nextCursor: hasMore && last
+        ? Buffer.from(JSON.stringify({ ts: last.ts, id: last.msg_id }), 'utf8').toString('base64url')
+        : null,
+    };
+  }
+
+  listMessages(chatId, { before, after, cursor, limit = 100 } = {}) {
+    if (!this.#scope(chatId).inScope) return null;
+    const size = Math.max(1, Math.min(200, Number(limit) || 100));
+    const decoded = this.#decodeCursor(cursor);
+    if (cursor && !decoded) return { error: 'invalid_cursor' };
+    const clauses = ['remote_jid = ?'];
+    const params = [chatId];
+    if (before != null) { clauses.push('ts < ?'); params.push(Number(before)); }
+    if (after != null) { clauses.push('ts > ?'); params.push(Number(after)); }
+    if (decoded) {
+      clauses.push('(ts > ? OR (ts = ? AND msg_id > ?))');
+      params.push(decoded.ts, decoded.ts, decoded.id);
+    }
+    const rows = this.#db.prepare(`
+      SELECT remote_jid, msg_id, participant, from_me, ts, payload_enc FROM messages
+      WHERE ${clauses.join(' AND ')} ORDER BY ts ASC, msg_id ASC LIMIT ?
+    `).all(...params, size + 1);
+    const { page, nextCursor } = this.#pageRows(rows, size);
+    return { messages: page.map(row => {
+      const aad = `messages|${row.remote_jid}|${row.msg_id}|${row.participant}|${row.from_me}`;
+      const payload = decodeJson(this.#open(row.payload_enc, aad));
+      return { chatId: row.remote_jid, messageId: row.msg_id, participant: row.participant || null,
+        fromMe: !!row.from_me, timestamp: row.ts, message: payload.message };
+    }), nextCursor };
+  }
+
+  searchMessages(query, { chatId, cursor, limit = 100 } = {}) {
+    if (chatId && !this.#scope(chatId).inScope) return null;
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return { messages: [], nextCursor: null };
+    const chats = chatId ? [chatId] : this.listChats().map(chat => chat.chatId);
+    const matches = [];
+    for (const id of chats) {
+      let pageCursor = null;
+      do {
+        const page = this.listMessages(id, { cursor: pageCursor, limit: 200 });
+        if (!page || page.error) break;
+        for (const message of page.messages) {
+          if (JSON.stringify(message.message).toLowerCase().includes(q)) matches.push(message);
+        }
+        pageCursor = page.nextCursor;
+      } while (pageCursor);
+    }
+    matches.sort((a, b) => a.timestamp - b.timestamp || a.messageId.localeCompare(b.messageId));
+    const decoded = this.#decodeCursor(cursor);
+    if (cursor && !decoded) return { error: 'invalid_cursor' };
+    const remaining = decoded ? matches.filter(message => message.timestamp > decoded.ts
+      || (message.timestamp === decoded.ts && message.messageId > decoded.id)) : matches;
+    const size = Math.max(1, Math.min(200, Number(limit) || 100));
+    const messages = remaining.slice(0, size);
+    const last = messages.at(-1);
+    return { messages, nextCursor: remaining.length > size && last
+      ? Buffer.from(JSON.stringify({ ts: last.timestamp, id: last.messageId }), 'utf8').toString('base64url')
+      : null };
+  }
+
+  syncStatus() {
+    return this.listChats().map(({ chatId, coverage, earliestTs, latestTs, messageCount }) => ({
+      chatId, coverage, earliestTs, latestTs, messageCount,
+      gaps: coverage === 'caught_up' ? [] : ['history_not_complete'],
+    }));
+  }
+
   schemaVersion() {
     return this.#db.prepare('SELECT COALESCE(MAX(version), 0) AS v FROM schema_version').get().v;
   }
@@ -448,4 +570,3 @@ class ArchiveStore {
     this.#db.close();
   }
 }
-

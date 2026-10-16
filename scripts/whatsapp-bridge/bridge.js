@@ -23,7 +23,7 @@ import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaile
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, readdirSync } from 'fs';
+import { chmodSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { createHash } from 'crypto';
 import qrcode from 'qrcode-terminal';
@@ -33,6 +33,9 @@ import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { createBridgeApp } from './http_app.js';
 import { createAuth, loadAuthConfig, parseBool } from './auth.js';
 import { openArchive, parseArchiveKeyHex } from './archive_store.js';
+import { createHistorySync } from './history_sync.js';
+import { createKillLatch } from './kill_latch.js';
+import { createKeychain } from './keychain.js';
 import {
   createReconnectScheduler,
   createVersionResolver,
@@ -94,6 +97,11 @@ const SEND_READ_RECEIPTS =
 //   BRIDGE_DM_INGEST_ENABLED  accepted but inert in phase 1: DM ingestion is not implemented
 const ARCHIVE_ENABLED = parseBool(process.env.BRIDGE_ARCHIVE_ENABLED);
 const DM_INGEST_ENABLED = parseBool(process.env.BRIDGE_DM_INGEST_ENABLED);
+const HISTORY_SYNC_ENABLED = parseBool(process.env.BRIDGE_HISTORY_SYNC_ENABLED);
+const V1_API_ENABLED = parseBool(process.env.BRIDGE_V1_API_ENABLED);
+const KILL_LATCH_ENABLED = parseBool(process.env.BRIDGE_KILL_LATCH_ENABLED);
+const KEYCHAIN_ENABLED = parseBool(process.env.BRIDGE_KEYCHAIN_ENABLED);
+const PERMISSIONS_HARDENING = parseBool(process.env.BRIDGE_PERMISSIONS_HARDENING);
 
 let authConfig;
 try {
@@ -109,6 +117,27 @@ const PORT = parseInt(getArg('port', '3000'), 10);
 const SESSION_DIR = getArg('session', path.join(process.env.HOME || '~', '.hermes', 'whatsapp', 'session'));
 // Sits beside the session directory, so the archive shares the profile-scoped location.
 const ARCHIVE_PATH = path.join(path.dirname(SESSION_DIR), 'archive.db');
+const KILL_LATCH_PATH = process.env.BRIDGE_KILL_LATCH_PATH || path.join(path.dirname(SESSION_DIR), 'kill.latch');
+const KEYCHAIN_PATH = process.env.BRIDGE_KEYCHAIN_FILE || path.join(path.dirname(SESSION_DIR), 'keychain.json');
+const killLatch = createKillLatch(KILL_LATCH_PATH, { enabled: KILL_LATCH_ENABLED });
+function hardenSessionPermissions(dir) {
+  if (!PERMISSIONS_HARDENING) return;
+  try {
+    chmodSync(dir, 0o700);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const target = path.join(dir, entry.name);
+      if (entry.isDirectory()) hardenSessionPermissions(target);
+      else chmodSync(target, 0o600);
+    }
+  } catch {}
+}
+if (PERMISSIONS_HARDENING) {
+  mkdirSync(path.dirname(SESSION_DIR), { recursive: true, mode: 0o700 });
+  chmodSync(path.dirname(SESSION_DIR), 0o700);
+  if (readdirSync(path.dirname(SESSION_DIR), { withFileTypes: true }).some(entry => entry.name === path.basename(SESSION_DIR))) {
+    try { chmodSync(SESSION_DIR, 0o700); } catch {}
+  }
+}
 // Cache directories: the Python gateway passes the profile-aware paths via
 // env (HERMES_HOME-aware, new cache/ layout).  Fall back to the legacy
 // hardcoded locations for bridges launched outside the gateway.
@@ -394,6 +423,7 @@ let connectionState = 'disconnected';
 
 // Opened in the startup block below when BRIDGE_ARCHIVE_ENABLED is set.
 let archive = null;
+let historySync = null;
 
 // Live messages pass through the archive before any other handling. The store
 // applies the scope filter itself, so DMs and self-chat are refused there and
@@ -420,7 +450,12 @@ const scheduleReconnect = createReconnectScheduler(() => startSocket());
 const getWAVersion = createVersionResolver(fetchLatestBaileysVersion);
 
 async function startSocket() {
+  if (killLatch.isLatched()) {
+    connectionState = 'latched';
+    return;
+  }
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+  hardenSessionPermissions(SESSION_DIR);
   const version = await getWAVersion();
 
   sock = makeWASocket({
@@ -429,7 +464,7 @@ async function startSocket() {
     logger,
     printQRInTerminal: false,
     browser: ['Hermes Agent', 'Chrome', '120.0'],
-    syncFullHistory: false,
+    syncFullHistory: HISTORY_SYNC_ENABLED && !!archive,
     markOnlineOnConnect: false,
     // Required for Baileys 7.x: without this, incoming messages that need
     // E2EE session re-establishment are silently dropped (msg.message === null)
@@ -448,7 +483,11 @@ async function startSocket() {
     },
   });
 
-  sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
+  sock.ev.on('creds.update', async () => {
+    await saveCreds();
+    hardenSessionPermissions(SESSION_DIR);
+    lidToPhone = buildLidMap();
+  });
 
   sock.ev.on('connection.update', (update) => {
     const { connection, lastDisconnect, qr } = update;
@@ -484,7 +523,7 @@ async function startSocket() {
             console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in 3s...`);
           }
         }
-        scheduleReconnect(reason === 515 ? 1000 : 3000);
+        if (!killLatch.isLatched()) scheduleReconnect(reason === 515 ? 1000 : 3000);
       }
     } else if (connection === 'open') {
       connectionState = 'connected';
@@ -509,6 +548,7 @@ async function startSocket() {
   });
 
   sock.ev.on('messages.update', async (updates) => {
+    if (historySync) historySync.ingestUpdates(updates);
     for (const { key, update } of updates || []) {
       if (!update?.pollUpdates) continue;
       const pollCreationId = key?.id || update.pollUpdates?.[0]?.pollCreationMessageKey?.id;
@@ -558,6 +598,17 @@ async function startSocket() {
       enqueuePollUpdateEvent({ key, update: { ...update, pollUpdates }, selectedOptions, aggregation });
     }
   });
+
+  if (historySync) {
+    sock.ev.on('messaging-history.set', batch => historySync.ingestHistory(batch));
+    sock.ev.on('groups.update', updates => {
+      for (const metadata of updates || []) {
+        const chatId = metadata.id || metadata.jid;
+        if (chatId) archive.upsertChat({ chatId, name: metadata.subject,
+          parentCommunityId: metadata.parentCommunityId || metadata.linkedParent || null });
+      }
+    });
+  }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     // In self-chat mode, your own messages commonly arrive as 'append' rather
@@ -840,15 +891,26 @@ async function startSocket() {
 // config below are resolved.
 if (ARCHIVE_ENABLED) {
   try {
+    let archiveKeyHex = process.env.BRIDGE_ARCHIVE_KEY_HEX;
+    if (KEYCHAIN_ENABLED) {
+      const keychain = createKeychain({ backend: process.env.BRIDGE_KEYCHAIN_BACKEND,
+        filePath: KEYCHAIN_PATH });
+      archiveKeyHex = keychain.getSecret(process.env.BRIDGE_ARCHIVE_KEY_NAME || 'BRIDGE_ARCHIVE_KEY') || archiveKeyHex;
+    }
     archive = openArchive({
       path: ARCHIVE_PATH,
-      getKey: () => parseArchiveKeyHex(process.env.BRIDGE_ARCHIVE_KEY_HEX),
+      getKey: () => parseArchiveKeyHex(archiveKeyHex),
+      hardenPermissions: PERMISSIONS_HARDENING,
     });
   } catch (err) {
     // The message names the problem (missing or wrong key), never the key itself.
     console.error(`❌ Archive could not be opened: ${err.message}`);
     process.exit(1);
   }
+}
+if (HISTORY_SYNC_ENABLED && archive) {
+  historySync = createHistorySync({ store: archive, getSock: () => sock,
+    isBlocked: () => killLatch.isLatched(), log: err => console.warn('[bridge] history sync failed:', err?.code || 'error') });
 }
 
 const app = createBridgeApp({
@@ -866,6 +928,10 @@ const app = createBridgeApp({
   sendReadReceipts: SEND_READ_RECEIPTS,
   scriptHash: SCRIPT_HASH,
   auth,
+  archive,
+  v1Enabled: V1_API_ENABLED,
+  historySync,
+  killLatch,
 });
 
 // Start
@@ -913,6 +979,7 @@ if (PAIR_ONLY) {
       console.log('⚠️  BRIDGE_DM_INGEST_ENABLED has no effect in phase 1: direct messages are not ingested.');
     }
     console.log();
-    scheduleReconnect(0);
+    if (!killLatch.isLatched()) scheduleReconnect(0);
+    else console.log('⛔ Kill latch active; sends, sync, and reconnect are disabled.');
   });
 }

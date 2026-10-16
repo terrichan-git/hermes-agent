@@ -65,7 +65,15 @@ export function createBridgeApp(deps) {
     sendReadReceipts,
     scriptHash,
     auth,
+    archive = null,
+    v1Enabled = false,
+    historySync = null,
+    killLatch = null,
   } = deps;
+
+  const latchGuard = (req, res, next) => killLatch?.isLatched()
+    ? res.status(503).json({ error: 'kill_latched' }) : next();
+  const writeGuards = [...auth.writeGuards, latchGuard];
 
   const app = express();
   app.use(express.json());
@@ -108,7 +116,7 @@ export function createBridgeApp(deps) {
   });
 
   // Send a message
-  app.post('/send', auth.writeGuards, async (req, res) => {
+  app.post('/send', writeGuards, async (req, res) => {
     const sock = getSock();
     if (!sock || getConnectionState() !== 'connected') {
       return res.status(503).json({ error: 'Not connected to WhatsApp' });
@@ -149,7 +157,7 @@ export function createBridgeApp(deps) {
   });
 
   // Edit a previously sent message
-  app.post('/edit', auth.writeGuards, async (req, res) => {
+  app.post('/edit', writeGuards, async (req, res) => {
     const sock = getSock();
     if (!sock || getConnectionState() !== 'connected') {
       return res.status(503).json({ error: 'Not connected to WhatsApp' });
@@ -184,7 +192,7 @@ export function createBridgeApp(deps) {
   });
 
   // Send media (image, video, document) natively
-  app.post('/send-media', auth.writeGuards, async (req, res) => {
+  app.post('/send-media', writeGuards, async (req, res) => {
     const sock = getSock();
     if (!sock || getConnectionState() !== 'connected') {
       return res.status(503).json({ error: 'Not connected to WhatsApp' });
@@ -288,7 +296,7 @@ export function createBridgeApp(deps) {
   // Send poll primitive. Approval UX is intentionally not wired here; gateway
   // approvals need text fallback and explicit confirmation semantics above this
   // low-level transport helper.
-  app.post('/send-poll', auth.writeGuards, async (req, res) => {
+  app.post('/send-poll', writeGuards, async (req, res) => {
     const sock = getSock();
     if (!sock || getConnectionState() !== 'connected') {
       return res.status(503).json({ error: 'Not connected to WhatsApp' });
@@ -311,7 +319,7 @@ export function createBridgeApp(deps) {
   });
 
   // Send native WhatsApp location pin
-  app.post('/send-location', auth.writeGuards, async (req, res) => {
+  app.post('/send-location', writeGuards, async (req, res) => {
     const sock = getSock();
     if (!sock || getConnectionState() !== 'connected') {
       return res.status(503).json({ error: 'Not connected to WhatsApp' });
@@ -334,7 +342,7 @@ export function createBridgeApp(deps) {
   });
 
   // Typing indicator
-  app.post('/typing', auth.writeGuards, async (req, res) => {
+  app.post('/typing', writeGuards, async (req, res) => {
     const sock = getSock();
     if (!sock || getConnectionState() !== 'connected') {
       return res.status(503).json({ error: 'Not connected' });
@@ -353,7 +361,7 @@ export function createBridgeApp(deps) {
 
   // Mark an inbound message as read only after the Python adapter has accepted
   // it through the authoritative DM/group/mention intake policy.
-  app.post('/read', auth.writeGuards, async (req, res) => {
+  app.post('/read', writeGuards, async (req, res) => {
     const sock = getSock();
     if (!sock || getConnectionState() !== 'connected') {
       return res.status(503).json({ error: 'Not connected' });
@@ -413,6 +421,56 @@ export function createBridgeApp(deps) {
       capabilities: { outboundMentions: true },
     });
   });
+
+  if (v1Enabled) {
+    app.get('/v1/chats', auth.guard('read'), (req, res) => {
+      const type = req.query.type;
+      if (type && !['group', 'channel', 'community'].includes(type)) {
+        return res.status(400).json({ error: 'invalid_chat_type' });
+      }
+      return res.json({ chats: archive?.listChats({ type }) || [] });
+    });
+    app.get('/v1/messages', auth.guard('read'), (req, res) => {
+      if (!req.query.chat_id) return res.status(400).json({ error: 'chat_id_required' });
+      const page = archive?.listMessages(req.query.chat_id, req.query);
+      if (page === null) return res.status(403).json({ error: 'out_of_scope' });
+      if (page?.error) return res.status(400).json(page);
+      return res.json(page || { messages: [], nextCursor: null });
+    });
+    app.get('/v1/search', auth.guard('read'), (req, res) => {
+      if (!req.query.q) return res.status(400).json({ error: 'q_required' });
+      const page = archive?.searchMessages(req.query.q, { chatId: req.query.chat_id,
+        cursor: req.query.cursor, limit: req.query.limit });
+      if (page === null) return res.status(403).json({ error: 'out_of_scope' });
+      if (page?.error) return res.status(400).json(page);
+      return res.json(page || { messages: [], nextCursor: null });
+    });
+    app.get('/v1/sync/status', auth.guard('read'), (req, res) => res.json({
+      connectionState: getConnectionState(), latched: !!killLatch?.isLatched(),
+      running: !!historySync?.isRunning(), chats: archive?.syncStatus() || [],
+    }));
+    app.post('/v1/sync/backfill', auth.guard('operator'), latchGuard, async (req, res) => {
+      if (!req.body?.chat_id) return res.status(400).json({ error: 'chat_id_required' });
+      if (!archive?.isInScope(req.body.chat_id)) return res.status(403).json({ error: 'out_of_scope' });
+      const result = await historySync?.backfill(req.body.chat_id, { pages: req.body.pages });
+      if (!result) return res.status(409).json({ error: 'history_sync_disabled' });
+      if (result.reason === 'latched') return res.status(503).json({ error: 'kill_latched' });
+      return res.status(result.started ? 202 : 409).json(result);
+    });
+    app.post('/v1/operator/kill', auth.guard('operator'), (req, res) => {
+      if (!killLatch?.enabled) return res.status(404).json({ error: 'kill_latch_disabled' });
+      killLatch.latch(req.body?.reason || 'operator-api');
+      historySync?.stop();
+      const socket = getSock();
+      try { socket?.end?.(new Error('operator kill latch')); } catch {}
+      return res.json(killLatch.status());
+    });
+    app.post('/v1/operator/unlatch', auth.guard('operator'), (req, res) => {
+      if (!killLatch?.enabled) return res.status(404).json({ error: 'kill_latch_disabled' });
+      killLatch.unlatch();
+      return res.json({ latched: false });
+    });
+  }
 
   return app;
 }
