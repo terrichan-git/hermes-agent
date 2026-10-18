@@ -73,7 +73,8 @@ export function createBridgeApp(deps) {
 
   const latchGuard = (req, res, next) => killLatch?.isLatched()
     ? res.status(503).json({ error: 'kill_latched' }) : next();
-  const writeGuards = [...auth.writeGuards, latchGuard];
+  // With the latch feature off the write routes keep exactly the phase-1 guard chain.
+  const writeGuards = killLatch?.enabled ? [...auth.writeGuards, latchGuard] : auth.writeGuards;
 
   const app = express();
   app.use(express.json());
