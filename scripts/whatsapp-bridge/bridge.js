@@ -23,7 +23,7 @@ import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaile
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { chmodSync, mkdirSync, readFileSync, readdirSync } from 'fs';
+import { mkdirSync, readFileSync, readdirSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { createHash } from 'crypto';
 import qrcode from 'qrcode-terminal';
@@ -36,6 +36,7 @@ import { openArchive, parseArchiveKeyHex } from './archive_store.js';
 import { createHistorySync } from './history_sync.js';
 import { createKillLatch } from './kill_latch.js';
 import { createKeychain } from './keychain.js';
+import { ensurePrivateDir, hardenTree } from './permissions.js';
 import {
   createReconnectScheduler,
   createVersionResolver,
@@ -126,22 +127,12 @@ const KILL_LATCH_PATH = process.env.BRIDGE_KILL_LATCH_PATH || path.join(path.dir
 const KEYCHAIN_PATH = process.env.BRIDGE_KEYCHAIN_FILE || path.join(path.dirname(SESSION_DIR), 'keychain.json');
 const killLatch = createKillLatch(KILL_LATCH_PATH, { enabled: KILL_LATCH_ENABLED });
 function hardenSessionPermissions(dir) {
-  if (!PERMISSIONS_HARDENING) return;
-  try {
-    chmodSync(dir, 0o700);
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const target = path.join(dir, entry.name);
-      if (entry.isDirectory()) hardenSessionPermissions(target);
-      else chmodSync(target, 0o600);
-    }
-  } catch {}
+  if (PERMISSIONS_HARDENING) hardenTree(dir);
 }
 if (PERMISSIONS_HARDENING) {
-  mkdirSync(path.dirname(SESSION_DIR), { recursive: true, mode: 0o700 });
-  chmodSync(path.dirname(SESSION_DIR), 0o700);
-  if (readdirSync(path.dirname(SESSION_DIR), { withFileTypes: true }).some(entry => entry.name === path.basename(SESSION_DIR))) {
-    try { chmodSync(SESSION_DIR, 0o700); } catch {}
-  }
+  // Session parent (archive, latch and keychain-file sit here) and the session tree.
+  ensurePrivateDir(path.dirname(SESSION_DIR));
+  hardenSessionPermissions(SESSION_DIR);
 }
 // Cache directories: the Python gateway passes the profile-aware paths via
 // env (HERMES_HOME-aware, new cache/ layout).  Fall back to the legacy
@@ -488,10 +479,12 @@ async function startSocket() {
     },
   });
 
-  sock.ev.on('creds.update', async () => {
-    await saveCreds();
-    hardenSessionPermissions(SESSION_DIR);
+  sock.ev.on('creds.update', () => {
+    const saved = saveCreds();
     lidToPhone = buildLidMap();
+    // Flag off: identical to base (saveCreds not awaited). Flag on: re-harden once the
+    // write lands; a rejected save still surfaces as before.
+    if (PERMISSIONS_HARDENING) Promise.resolve(saved).then(() => hardenSessionPermissions(SESSION_DIR));
   });
 
   sock.ev.on('connection.update', (update) => {
