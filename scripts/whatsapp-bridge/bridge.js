@@ -916,6 +916,22 @@ if (HISTORY_SYNC_ENABLED && archive) {
     isBlocked: () => killLatch.isLatched(), log: err => console.warn('[bridge] history sync failed:', err?.code || 'error') });
 }
 
+// A latch set from outside the process (node kill-latch.mjs set) is enforced here
+// within a few seconds: history work stops and the socket closes. The connection
+// handler and startSocket() already refuse to reconnect while latched. Inert when
+// BRIDGE_KILL_LATCH_ENABLED is off.
+let latchEnforced = false;
+function enforceKillLatch() {
+  if (!killLatch.isLatched()) { latchEnforced = false; return; }
+  if (latchEnforced) return;
+  latchEnforced = true;
+  historySync?.stop();
+  console.log('⛔ Kill latch set; stopping history sync and closing the WhatsApp socket.');
+  try { sock?.end?.(new Error('kill latch')); } catch {}
+  connectionState = 'latched';
+}
+if (KILL_LATCH_ENABLED) setInterval(enforceKillLatch, 2000).unref();
+
 const app = createBridgeApp({
   getSock: () => sock,
   getConnectionState: () => connectionState,
