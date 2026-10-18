@@ -422,22 +422,29 @@ export function createBridgeApp(deps) {
     });
   });
 
-  if (v1Enabled) {
-    app.get('/v1/chats', auth.guard('read'), (req, res) => {
+  // Defence in depth: bridge.js refuses to start with /v1 on and auth off, and the
+  // app refuses to serve /v1 that way too. With /v1 off, no /v1 route exists (404).
+  if (v1Enabled && !auth.enabled) {
+    app.use('/v1', (req, res) => res.status(403).json({ error: 'v1_requires_auth' }));
+  } else if (v1Enabled) {
+    // Read-only history routes. None of them calls the socket: no read receipts,
+    // presence, reactions or view counts are sent from /v1.
+    const needArchive = (req, res, next) => archive ? next() : res.status(409).json({ error: 'archive_disabled' });
+    app.get('/v1/chats', auth.guard('read'), needArchive, (req, res) => {
       const type = req.query.type;
       if (type && !['group', 'channel', 'community'].includes(type)) {
         return res.status(400).json({ error: 'invalid_chat_type' });
       }
       return res.json({ chats: archive?.listChats({ type }) || [] });
     });
-    app.get('/v1/messages', auth.guard('read'), (req, res) => {
+    app.get('/v1/messages', auth.guard('read'), needArchive, (req, res) => {
       if (!req.query.chat_id) return res.status(400).json({ error: 'chat_id_required' });
       const page = archive?.listMessages(req.query.chat_id, req.query);
       if (page === null) return res.status(403).json({ error: 'out_of_scope' });
       if (page?.error) return res.status(400).json(page);
       return res.json(page || { messages: [], nextCursor: null });
     });
-    app.get('/v1/search', auth.guard('read'), (req, res) => {
+    app.get('/v1/search', auth.guard('read'), needArchive, (req, res) => {
       if (!req.query.q) return res.status(400).json({ error: 'q_required' });
       const page = archive?.searchMessages(req.query.q, { chatId: req.query.chat_id,
         cursor: req.query.cursor, limit: req.query.limit });
@@ -449,11 +456,18 @@ export function createBridgeApp(deps) {
       connectionState: getConnectionState(), latched: !!killLatch?.isLatched(),
       running: !!historySync?.isRunning(), chats: archive?.syncStatus() || [],
     }));
-    app.post('/v1/sync/backfill', auth.guard('operator'), latchGuard, async (req, res) => {
+    app.post('/v1/sync/backfill', auth.guard('operator'), latchGuard, needArchive, async (req, res) => {
       if (!req.body?.chat_id) return res.status(400).json({ error: 'chat_id_required' });
       if (!archive?.isInScope(req.body.chat_id)) return res.status(403).json({ error: 'out_of_scope' });
-      const result = await historySync?.backfill(req.body.chat_id, { pages: req.body.pages });
-      if (!result) return res.status(409).json({ error: 'history_sync_disabled' });
+      if (!historySync) return res.status(409).json({ error: 'history_sync_disabled' });
+      // Preflight in backfill() is synchronous, so once it is running the worker has
+      // started; answer 202 at once instead of holding the request for the whole walk.
+      const work = historySync.backfill(req.body.chat_id, { pages: req.body.pages });
+      if (historySync.isRunning()) {
+        work.catch(() => {});
+        return res.status(202).json({ started: true, chatId: req.body.chat_id });
+      }
+      const result = await work;
       if (result.reason === 'latched') return res.status(503).json({ error: 'kill_latched' });
       return res.status(result.started ? 202 : 409).json(result);
     });

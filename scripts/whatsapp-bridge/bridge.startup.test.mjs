@@ -126,3 +126,9 @@ test('all phase-2 flags on (mocks, temp HOME): setup succeeds and hardening appl
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(state(r), { archive: true, history: true, latched: false, latchEnabled: true });
 });
+
+test('/v1 on with auth off refuses to start', () => {
+  const r = evalSetup({ BRIDGE_V1_API_ENABLED: '1' });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /BRIDGE_V1_API_ENABLED requires BRIDGE_AUTH_REQUIRED/);
+});

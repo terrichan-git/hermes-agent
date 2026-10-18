@@ -112,6 +112,11 @@ try {
   process.exit(1);
 }
 const auth = createAuth(authConfig);
+// The /v1 history API serves archived content, so it never runs unauthenticated.
+if (V1_API_ENABLED && !authConfig.enabled) {
+  console.error('❌ BRIDGE_V1_API_ENABLED requires BRIDGE_AUTH_REQUIRED with read/operator tokens; refusing to start.');
+  process.exit(1);
+}
 
 const PORT = parseInt(getArg('port', '3000'), 10);
 const SESSION_DIR = getArg('session', path.join(process.env.HOME || '~', '.hermes', 'whatsapp', 'session'));
