@@ -548,7 +548,9 @@ async function startSocket() {
   });
 
   sock.ev.on('messages.update', async (updates) => {
-    if (historySync) historySync.ingestUpdates(updates);
+    if (historySync) {
+      try { historySync.ingestUpdates(updates); } catch (err) { console.warn('[bridge] history ingest failed:', err?.code || 'error'); }
+    }
     for (const { key, update } of updates || []) {
       if (!update?.pollUpdates) continue;
       const pollCreationId = key?.id || update.pollUpdates?.[0]?.pollCreationMessageKey?.id;
@@ -600,14 +602,15 @@ async function startSocket() {
   });
 
   if (historySync) {
-    sock.ev.on('messaging-history.set', batch => historySync.ingestHistory(batch));
-    sock.ev.on('groups.update', updates => {
-      for (const metadata of updates || []) {
-        const chatId = metadata.id || metadata.jid;
-        if (chatId) archive.upsertChat({ chatId, name: metadata.subject,
-          parentCommunityId: metadata.parentCommunityId || metadata.linkedParent || null });
-      }
-    });
+    // Every history batch (initial, full and on-demand backfill responses) goes through
+    // one scoped, idempotent path. Failures log only an error code, never content.
+    const guarded = (fn) => (data) => {
+      try { fn(data); } catch (err) { console.warn('[bridge] history ingest failed:', err?.code || 'error'); }
+    };
+    sock.ev.on('messaging-history.set', guarded(batch => historySync.ingestHistory(batch)));
+    sock.ev.on('messages.reaction', guarded(reactions => historySync.ingestReactions(reactions)));
+    sock.ev.on('groups.upsert', guarded(groups => historySync.ingestGroups(groups)));
+    sock.ev.on('groups.update', guarded(groups => historySync.ingestGroups(groups)));
   }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {

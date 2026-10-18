@@ -23,6 +23,7 @@ import { classifyChatJid } from './scope_filter.js';
 
 const COVERAGE_STATES = ['syncing', 'caught_up', 'partial', 'unsupported', 'failed'];
 const EVENT_KINDS = ['edit', 'delete', 'reaction'];
+const COMMUNITY_KINDS = ['community', 'community_announce'];
 
 // Sealed-field format: [version:1][iv:12][tag:16][ciphertext]. Version 1 is AES-256-GCM.
 const SEAL_VERSION = 1;
@@ -273,9 +274,12 @@ class ArchiveStore {
    * Set or update a chat's kind, parent community and name. Refused for out-of-scope chats.
    * @returns {{stored: boolean, reason?: string}}
    */
-  upsertChat({ chatId, parentCommunityId = null, name = null }) {
+  upsertChat({ chatId, parentCommunityId = null, name = null, kind = undefined }) {
     const scope = this.#scope(chatId);
     if (!scope.inScope) return { stored: false, reason: scope.reason };
+    // Group metadata may name a group a community or its announcement chat. Only an
+    // @g.us id the scope filter already admits as a group-type chat can take those kinds.
+    const storedKind = kind && COMMUNITY_KINDS.includes(kind) && scope.reason === 'group' ? kind : scope.kind;
     const now = Date.now();
     const nameEnc = name == null ? null : this.#seal(String(name), `chats|name|${chatId}`);
     this.#tx(() => {
@@ -287,7 +291,7 @@ class ArchiveStore {
           parent_community_id = COALESCE(excluded.parent_community_id, chats.parent_community_id),
           name_enc = COALESCE(excluded.name_enc, chats.name_enc),
           updated_at = excluded.updated_at
-      `).run(chatId, scope.kind, parentCommunityId, nameEnc, now);
+      `).run(chatId, storedKind, parentCommunityId, nameEnc, now);
     });
     return { stored: true };
   }
@@ -432,6 +436,19 @@ class ArchiveStore {
     return this.#db.prepare('SELECT COUNT(*) AS n FROM messages WHERE remote_jid = ?').get(chatId).n;
   }
 
+  /** The oldest archived message key and timestamp (seconds), the anchor for on-demand backfill. */
+  oldestMessage(chatId) {
+    if (!this.#scope(chatId).inScope) return null;
+    const row = this.#db.prepare(`
+      SELECT remote_jid, msg_id, participant, from_me, ts FROM messages
+      WHERE remote_jid = ? AND ts > 0 ORDER BY ts ASC, msg_id ASC LIMIT 1
+    `).get(chatId);
+    if (!row) return null;
+    const key = { remoteJid: row.remote_jid, id: row.msg_id, fromMe: !!row.from_me };
+    if (row.participant) key.participant = row.participant;
+    return { key, timestamp: row.ts };
+  }
+
   isInScope(chatId) {
     return this.#scope(chatId).inScope;
   }
@@ -504,10 +521,16 @@ class ArchiveStore {
     const size = Math.max(1, Math.min(200, Number(limit) || 100));
     const decoded = this.#decodeCursor(cursor);
     if (cursor && !decoded) return { error: 'invalid_cursor' };
+    const bound = value => value == null || value === '' ? null : Number(value);
+    const beforeTs = bound(before);
+    const afterTs = bound(after);
+    if ((beforeTs !== null && !Number.isFinite(beforeTs)) || (afterTs !== null && !Number.isFinite(afterTs))) {
+      return { error: 'invalid_range' };
+    }
     const clauses = ['remote_jid = ?'];
     const params = [chatId];
-    if (before != null) { clauses.push('ts < ?'); params.push(Number(before)); }
-    if (after != null) { clauses.push('ts > ?'); params.push(Number(after)); }
+    if (beforeTs !== null) { clauses.push('ts < ?'); params.push(beforeTs); }
+    if (afterTs !== null) { clauses.push('ts > ?'); params.push(afterTs); }
     if (decoded) {
       clauses.push('(ts > ? OR (ts = ? AND msg_id > ?))');
       params.push(decoded.ts, decoded.ts, decoded.id);
