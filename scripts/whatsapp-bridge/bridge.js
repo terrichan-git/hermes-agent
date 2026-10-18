@@ -461,6 +461,10 @@ async function startSocket() {
     printQRInTerminal: false,
     browser: ['Hermes Agent', 'Chrome', '120.0'],
     syncFullHistory: HISTORY_SYNC_ENABLED && !!archive,
+    // rc13's default shouldSyncHistoryMessage drops FULL history batches. Accept every
+    // processable type only with history sync on; flag off leaves the key absent so the
+    // library default applies exactly as before.
+    ...(HISTORY_SYNC_ENABLED && archive ? { shouldSyncHistoryMessage: () => true } : {}),
     markOnlineOnConnect: false,
     // Required for Baileys 7.x: without this, incoming messages that need
     // E2EE session re-establishment are silently dropped (msg.message === null)

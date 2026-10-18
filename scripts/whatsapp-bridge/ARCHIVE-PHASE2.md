@@ -35,6 +35,13 @@ the session dir).
 - Live `messages.upsert` keeps archiving while a backfill waits. DMs, LID, self-chat,
   status and broadcast are refused by the store on every path; `BRIDGE_DM_INGEST_ENABLED`
   stays inert.
+- With the flag on the socket also gets `shouldSyncHistoryMessage: () => true`, because the
+  rc13 default silently drops `FULL` history batches. With the flag off the key is absent.
+- rc13 sends `requireFullSync` only in the **pairing registration** node, and the desktop
+  `webSubPlatform` only when `browser` is `['Mac OS', 'Desktop']` (the bridge uses
+  `['Hermes Agent', 'Chrome', '120.0']`). So on the already-paired session, turning on
+  `syncFullHistory` probably does not trigger a fresh full replay; on-demand backfill is the
+  realistic path. Changing the browser identity or re-pairing is not approved.
 - Not proven: whether this already-paired session replays old history with
   `syncFullHistory` on, how far back on-demand history reaches, and channel history
   behaviour. All need the empirical gate in vault#658 §2.
