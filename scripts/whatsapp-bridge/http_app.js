@@ -433,7 +433,7 @@ export function createBridgeApp(deps) {
     const needArchive = (req, res, next) => archive ? next() : res.status(409).json({ error: 'archive_disabled' });
     app.get('/v1/chats', auth.guard('read'), needArchive, (req, res) => {
       const type = req.query.type;
-      if (type && !['group', 'channel', 'community'].includes(type)) {
+      if (type && !['group', 'channel', 'community', 'direct'].includes(type)) {
         return res.status(400).json({ error: 'invalid_chat_type' });
       }
       return res.json({ chats: archive?.listChats({ type }) || [] });

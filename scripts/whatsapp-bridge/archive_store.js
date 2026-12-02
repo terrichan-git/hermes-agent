@@ -11,8 +11,10 @@
  * Writes: every batch runs inside one BEGIN IMMEDIATE transaction. node:sqlite
  * is synchronous, so writes are also serialised within the process.
  *
- * The store re-applies the scope filter on every write and read, so an
- * unfiltered caller cannot persist or serve a DM through it.
+ * The store re-applies the scope filter on every write and read. Direct
+ * chats are stored and served only when `allowDirect` is set (default
+ * false). With the option off, a direct row already on disk is unreadable
+ * again: lists, search and getMessage omit it.
  */
 
 import { DatabaseSync } from 'node:sqlite';
@@ -85,6 +87,24 @@ const MIGRATIONS = [
       CREATE INDEX events_message ON events (remote_jid, msg_id);
     `,
   },
+  {
+    // SQLite cannot ALTER a CHECK. Rebuild chats so kind may also be 'direct'.
+    // No other table references chats (foreign_keys is ON). Do not edit migration 1.
+    version: 2,
+    sql: `
+      CREATE TABLE chats_new (
+        chat_id             TEXT PRIMARY KEY,
+        kind                TEXT NOT NULL CHECK (kind IN ('group','channel','community','community_announce','unknown','direct')),
+        parent_community_id TEXT,
+        name_enc            BLOB,
+        updated_at          INTEGER NOT NULL
+      );
+      INSERT INTO chats_new (chat_id, kind, parent_community_id, name_enc, updated_at)
+        SELECT chat_id, kind, parent_community_id, name_enc, updated_at FROM chats;
+      DROP TABLE chats;
+      ALTER TABLE chats_new RENAME TO chats;
+    `,
+  },
 ];
 
 /** Parse a 32-byte key from 64 hex characters. Returns null when the input is not a valid key. */
@@ -155,8 +175,10 @@ function validKey(key) {
  * @param {string} opts.path            Database file path.
  * @param {() => Buffer|null} opts.getKey  Key provider. Must return a 32-byte Buffer.
  * @param {string[]} [opts.selfIds]     The bridge's own JIDs, for self-chat refusal reasons.
+ * @param {boolean} [opts.allowDirect]  Archive and serve 1:1 chats. Default false.
+ *                                    Has effect only while the archive is open with it set.
  */
-export function openArchive({ path, getKey, selfIds = [], hardenPermissions = false }) {
+export function openArchive({ path, getKey, selfIds = [], hardenPermissions = false, allowDirect = false }) {
   if (typeof getKey !== 'function') throw new Error('archive key provider is required');
   const key = getKey();
   if (!Buffer.isBuffer(key) || key.length !== 32) {
@@ -178,7 +200,7 @@ export function openArchive({ path, getKey, selfIds = [], hardenPermissions = fa
     if (existsSync(path + suffix)) chmodSync(path + suffix, 0o600);
   }
 
-  const store = new ArchiveStore(db, key, selfIds);
+  const store = new ArchiveStore(db, key, selfIds, allowDirect);
   try {
     store.migrate();
     store.checkKey();
@@ -193,11 +215,13 @@ class ArchiveStore {
   #db;
   #key;
   #selfIds;
+  #allowDirect;
 
-  constructor(db, key, selfIds) {
+  constructor(db, key, selfIds, allowDirect) {
     this.#db = db;
     this.#key = key;
     this.#selfIds = selfIds;
+    this.#allowDirect = !!allowDirect;
   }
 
   /** Apply pending migrations, each in its own transaction. */
@@ -251,8 +275,17 @@ class ArchiveStore {
     return row ? new Map([[chatId, row.kind]]) : null;
   }
 
+  /** Own JIDs (phone and LID), known once the socket is open. Keeps self-chat out of scope. */
+  setSelfIds(ids) {
+    this.#selfIds = (Array.isArray(ids) ? ids : []).filter(id => typeof id === 'string' && id);
+  }
+
   #scope(chatId) {
-    return classifyChatJid(chatId, { selfIds: this.#selfIds, knownKinds: this.#knownKindsFor(chatId) });
+    return classifyChatJid(chatId, {
+      selfIds: this.#selfIds,
+      knownKinds: this.#knownKindsFor(chatId),
+      allowDirect: this.#allowDirect,
+    });
   }
 
   #seal(plaintext, aad) {
@@ -415,7 +448,7 @@ class ArchiveStore {
 
   /**
    * Message content for Baileys' getMessage retry path. Returns null when the message is
-   * absent or out of scope, so a DM can never be read back through this method.
+   * absent or out of scope. With allowDirect off, a direct chat is out of scope here too.
    */
   getMessage(key) {
     if (!validKey(key)) return null;
@@ -470,7 +503,7 @@ class ArchiveStore {
   }
 
   listChats({ type } = {}) {
-    const allowed = new Set(['group', 'channel', 'community']);
+    const allowed = new Set(['group', 'channel', 'community', 'direct']);
     if (type != null && !allowed.has(type)) return [];
     const rows = this.#db.prepare(`
       SELECT c.chat_id, c.kind, c.parent_community_id, c.name_enc,

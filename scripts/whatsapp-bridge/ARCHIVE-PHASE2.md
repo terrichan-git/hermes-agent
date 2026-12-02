@@ -32,9 +32,9 @@ the session dir).
 - Correlation: by `peerDataRequestSessionId === requestId`; an untagged ON_DEMAND batch is
   matched to the single outstanding request. Whether the phone echoes the request id is
   **unverified until the empirical live test** (not approved yet).
-- Live `messages.upsert` keeps archiving while a backfill waits. DMs, LID, self-chat,
-  status and broadcast are refused by the store on every path; `BRIDGE_DM_INGEST_ENABLED`
-  stays inert.
+- Live `messages.upsert` keeps archiving while a backfill waits. Self-chat, status and
+  broadcast stay refused on every path. 1:1 chats are archived only when
+  `BRIDGE_DM_INGEST_ENABLED` is on; see "1:1 chats (read-only)" below.
 - With the flag on the socket also gets `shouldSyncHistoryMessage: () => true`, because the
   rc13 default silently drops `FULL` history batches. With the flag off the key is absent.
 - rc13 sends `requireFullSync` only in the **pairing registration** node, and the desktop
@@ -48,7 +48,8 @@ the session dir).
 
 ## /v1 read API
 
-`GET /v1/chats?type=`, `GET /v1/messages?chat_id=&before=&after=&cursor=&limit=`,
+`GET /v1/chats?type=` (`group`, `channel`, `community`, or `direct`),
+`GET /v1/messages?chat_id=&before=&after=&cursor=&limit=`,
 `GET /v1/search?q=&chat_id=&cursor=&limit=`, `GET /v1/sync/status` (read token);
 `POST /v1/sync/backfill`, `POST /v1/operator/kill`, `POST /v1/operator/unlatch` (operator
 token). 200 rows/page max, opaque cursors, out-of-scope ids 403 on every route. `/v1` never
@@ -73,10 +74,43 @@ The file backend is plaintext at rest (0600) and is not intended for the Mac dep
 ## Known limits / still out of scope
 
 Approval receipts and `POST /v1/send`; SQLCipher / whole-file encryption; live E2E and the
-empirical backfill gate; DM ingestion; complete channel history claims; Harbor installation;
-Meta-warning auto-latch and alerting; disk-pressure pause; encrypted backups; `chats.*` /
-`contacts.*` handling beyond group metadata. Default `archive.db`, `kill.latch` and
-`keychain.json` paths sit beside the session dir, which bridge1 and bridge2 share
-(`~/.hermes/whatsapp`). Set `BRIDGE_KILL_LATCH_PATH` and `BRIDGE_KEYCHAIN_FILE` per bridge
-before enabling; `archive.db` has no path setting yet (phase-1 design call #4), so only one
-bridge sharing that parent may enable the archive.
+empirical backfill gate; merging a phone JID with its LID; complete channel history claims;
+Harbor installation; Meta-warning auto-latch and alerting; disk-pressure pause; encrypted
+backups; `chats.*` / `contacts.*` handling beyond group metadata. Default `archive.db`,
+`kill.latch` and `keychain.json` paths sit beside the session dir, which bridge1 and bridge2
+share (`~/.hermes/whatsapp`). Set `BRIDGE_KILL_LATCH_PATH` and `BRIDGE_KEYCHAIN_FILE` per
+bridge before enabling; `archive.db` has no path setting yet (phase-1 design call #4), so
+only one bridge sharing that parent may enable the archive.
+
+## 1:1 chats (read-only)
+
+`BRIDGE_DM_INGEST_ENABLED` defaults **off**. It takes effect only when
+`BRIDGE_ARCHIVE_ENABLED` is also on. With both on, the archive stores 1:1 chats and `/v1`
+serves them read-only. With the flag unset, behaviour stays phase 2: those chats are refused.
+
+In scope: `<digits>@s.whatsapp.net` and `<digits>@lid` (local part is digits only, no device
+suffix, case-sensitive). Still out of scope: self-chat, `status@broadcast`, broadcast lists,
+`@c.us`, `hosted`, `hosted.lid`, and anything malformed or unknown. Groups and channels are
+unchanged.
+
+Self-chat is recognised from the bridge's own JIDs, which the archive learns when the socket
+opens (`setSelfIds`), so notes-to-self are never archived.
+
+A person may appear under both a phone JID and a LID JID. Those are two separate chats. The
+archive does not merge them. Chat names are whatever history sync already passes to
+`upsertChat`.
+
+No new code sends messages, read receipts, presence, or reactions. While DM ingest is on,
+`WHATSAPP_SEND_READ_RECEIPTS` is ignored so the bridge does not send read receipts. If both
+are set, startup prints a one-line warning.
+
+Recommended read-only deployment:
+
+- `WHATSAPP_MODE=self-chat` (the default)
+- no `BRIDGE_TOKEN_SEND`
+- `BRIDGE_SEND_ENABLED` unset
+- `BRIDGE_AUTH_REQUIRED=1` with `BRIDGE_TOKEN_READ` only
+- `BRIDGE_V1_API_ENABLED=1`
+- `BRIDGE_ARCHIVE_ENABLED=1`
+- `BRIDGE_DM_INGEST_ENABLED=1`
+- `WHATSAPP_SEND_READ_RECEIPTS` unset

@@ -33,6 +33,7 @@ import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { createBridgeApp } from './http_app.js';
 import { createAuth, loadAuthConfig, parseBool } from './auth.js';
 import { openArchive, parseArchiveKeyHex } from './archive_store.js';
+import { archiveLiveMessage } from './live_ingest.js';
 import { createHistorySync } from './history_sync.js';
 import { createKillLatch } from './kill_latch.js';
 import { createKeychain } from './keychain.js';
@@ -95,7 +96,8 @@ const SEND_READ_RECEIPTS =
 //   BRIDGE_ARCHIVE_ENABLED    durable encrypted archive of in-scope chats (needs BRIDGE_ARCHIVE_KEY_HEX)
 //   BRIDGE_AUTH_REQUIRED      bearer token on every route (BRIDGE_TOKEN_READ/_SEND/_OPERATOR)
 //   BRIDGE_SEND_ENABLED       global send gate; only enforced when auth is on
-//   BRIDGE_DM_INGEST_ENABLED  accepted but inert in phase 1: DM ingestion is not implemented
+//   BRIDGE_DM_INGEST_ENABLED  with the archive on, archives 1:1 chats read-only (default off).
+//                             While set, read receipts stay off.
 const ARCHIVE_ENABLED = parseBool(process.env.BRIDGE_ARCHIVE_ENABLED);
 const DM_INGEST_ENABLED = parseBool(process.env.BRIDGE_DM_INGEST_ENABLED);
 const HISTORY_SYNC_ENABLED = parseBool(process.env.BRIDGE_HISTORY_SYNC_ENABLED);
@@ -422,17 +424,13 @@ let archive = null;
 let historySync = null;
 
 // Live messages pass through the archive before any other handling. The store
-// applies the scope filter itself, so DMs and self-chat are refused there and
-// this function has no DM branch. Only counts and refusal reasons are logged.
+// applies the scope filter itself (1:1 only when the archive was opened with
+// allowDirect). Only counts and refusal reasons are logged. Never touches the socket.
 function archiveInbound(msg) {
-  try {
-    const { written, refused } = archive.recordMessages([
-      { key: msg.key, message: msg.message, timestamp: msg.messageTimestamp },
-    ]);
-    emitDebugEvent({ stage: 'archive', written, refused });
-  } catch (err) {
-    console.warn('[bridge] archive write failed:', err.code || 'error');
-  }
+  const result = archiveLiveMessage(archive, msg, (code) => {
+    console.warn('[bridge] archive write failed:', code);
+  });
+  if (result) emitDebugEvent({ stage: 'archive', written: result.written, refused: result.refused });
 }
 
 function emitPairEvent(event) {
@@ -529,6 +527,8 @@ async function startSocket() {
       }
     } else if (connection === 'open') {
       connectionState = 'connected';
+      // Own JIDs only (never content): lets the archive refuse self-chat when 1:1 ingest is on.
+      archive?.setSelfIds([sock?.user?.id, sock?.user?.lid]);
       const connectedUser = sock?.user
         ? {
             id: sock.user.id || null,
@@ -906,6 +906,7 @@ if (ARCHIVE_ENABLED) {
       path: ARCHIVE_PATH,
       getKey: () => parseArchiveKeyHex(archiveKeyHex),
       hardenPermissions: PERMISSIONS_HARDENING,
+      allowDirect: DM_INGEST_ENABLED,
     });
   } catch (err) {
     // The message names the problem (missing or wrong key), never the key itself.
@@ -946,7 +947,7 @@ const app = createBridgeApp({
   splitLongMessage,
   sleep,
   chunkDelayMs: CHUNK_DELAY_MS,
-  sendReadReceipts: SEND_READ_RECEIPTS,
+  sendReadReceipts: SEND_READ_RECEIPTS && !DM_INGEST_ENABLED,
   scriptHash: SCRIPT_HASH,
   auth,
   archive,
@@ -997,7 +998,10 @@ if (PAIR_ONLY) {
       console.log(`📦 Archive enabled for in-scope chats: ${ARCHIVE_PATH}`);
     }
     if (DM_INGEST_ENABLED) {
-      console.log('⚠️  BRIDGE_DM_INGEST_ENABLED has no effect in phase 1: direct messages are not ingested.');
+      console.log('⚠️  BRIDGE_DM_INGEST_ENABLED: with the archive on, 1:1 chats are archived read-only.');
+    }
+    if (SEND_READ_RECEIPTS && DM_INGEST_ENABLED) {
+      console.warn('⚠️  WHATSAPP_SEND_READ_RECEIPTS and BRIDGE_DM_INGEST_ENABLED are both set; read receipts stay off.');
     }
     console.log();
     if (!killLatch.isLatched()) scheduleReconnect(0);
